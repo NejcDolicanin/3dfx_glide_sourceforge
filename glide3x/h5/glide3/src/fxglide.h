@@ -2563,6 +2563,15 @@ grTBufferWriteMaskExt( FxU32 mask );
 void
 _grChipMask(FxU32 mask);
 
+/* [EXPERIMENT] redundant state filtering, see distate.c / gtex.c */
+extern FxBool _grStateDedup;
+
+void
+_grStateCachesReset(void);
+
+void
+_grTexLodDitherDesync(void);
+
 void
 _grTex2ppc(FxBool enable);
 

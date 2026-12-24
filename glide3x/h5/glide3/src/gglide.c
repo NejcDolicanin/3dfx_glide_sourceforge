@@ -1528,6 +1528,104 @@ _grTriFill(GrColor_t color, FxU32 depth, GrStencil_t stencil)
 #undef FN_NAME
 } /* _grTriFill */
 
+/* [EXPERIMENT] SLI clears at heights that are not a whole number of band
+ * groups.
+ *
+ * The 2D engine can only clear an SLI buffer when the area starts and ends
+ * on a (chips x band height) boundary, because every chip is sent the same
+ * blit.  A full screen clear at 800, 900 or 1080 lines never does, so it
+ * fell through to drawing one screen-sized triangle through the 3D
+ * pipeline.
+ *
+ * Instead, let the 2D engine take the part of the area that does sit on
+ * band group boundaries -- nearly all of it -- and send only the leftover
+ * rows at the edge through the triangle path.
+ *
+ * The boundaries are taken in physical scanlines counted from the top of
+ * the display, since that is what decides which chip owns a line; with a
+ * lower left origin that is the mirror image of the clip window.
+ */
+#define SLI_CLIP_ALIGNED() \
+  (!(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPTOP_SHIFT)) && \
+   !(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPBOTTOM_SHIFT)))
+
+/* Returns FXTRUE if the clip window can be split, and then the rows (in
+ * clip window coordinates) that the 2D engine can clear. */
+static FxBool
+_grSliClearSplit(FxU32 *minY, FxU32 *maxY)
+{
+  GR_DCL_GC;
+  const FxU32 period   = (gc->sliCount << gc->sliBandHeight);
+  const FxU32 scrH     = gc->state.screen_height;
+  const FxU32 clipMinY = ((gc->state.shadow.clipBottomTop >> SST_CLIPBOTTOM_SHIFT) & 0xFFF);
+  const FxU32 clipMaxY = ((gc->state.shadow.clipBottomTop >> SST_CLIPTOP_SHIFT) & 0xFFF);
+  FxU32 physTop, physBottom, blitTop, blitBottom;
+
+  if (gc->windowed || gc->textureBuffer.on || gc->textureAuxBuffer.on)
+    return FXFALSE;
+  if ((clipMaxY <= clipMinY) || (clipMaxY > scrH))
+    return FXFALSE;
+  /* the blit rows are divided by the chip count, so they must divide evenly */
+  if ((period & (period - 1)) || (scrH & (gc->sliCount - 1)))
+    return FXFALSE;
+
+  if (gc->state.shadow.fbzMode & SST_YORIGIN) {
+    physTop    = scrH - clipMaxY;
+    physBottom = scrH - clipMinY;
+  } else {
+    physTop    = clipMinY;
+    physBottom = clipMaxY;
+  }
+
+  blitTop    = ((physTop + period - 1) & ~(period - 1));
+  blitBottom = (physBottom & ~(period - 1));
+
+  /* Not worth two passes unless the blit gets at least half of it. */
+  if ((blitBottom <= blitTop) ||
+      (((blitBottom - blitTop) << 1) < (physBottom - physTop)))
+    return FXFALSE;
+
+  if ((minY != NULL) && (maxY != NULL)) {
+    if (gc->state.shadow.fbzMode & SST_YORIGIN) {
+      *minY = scrH - blitBottom;
+      *maxY = scrH - blitTop;
+    } else {
+      *minY = blitTop;
+      *maxY = blitBottom;
+    }
+  }
+
+  return FXTRUE;
+} /* _grSliClearSplit */
+
+/* Triangle fill restricted to rows [minY, maxY) of the clip window. */
+static void
+_grTriFillRows(GrColor_t color, FxU32 depth, GrStencil_t stencil,
+               FxU32 minY, FxU32 maxY)
+{
+#define FN_NAME "_grTriFillRows"
+  GR_BEGIN_NOFIFOCHECK(FN_NAME, 86);
+
+  REG_GROUP_BEGIN(BROADCAST_ID, clipLeftRight, 2, 0x03);
+  {
+    REG_GROUP_SET(hw, clipLeftRight, gc->state.shadow.clipLeftRight);
+    REG_GROUP_SET(hw, clipBottomTop, ((minY << SST_CLIPBOTTOM_SHIFT) |
+                                      (maxY << SST_CLIPTOP_SHIFT)));
+  }
+  REG_GROUP_END();
+
+  _grTriFill(color, depth, stencil);
+
+  /* put the real clip window back */
+  REG_GROUP_BEGIN(BROADCAST_ID, clipLeftRight, 2, 0x03);
+  {
+    REG_GROUP_SET(hw, clipLeftRight, gc->state.shadow.clipLeftRight);
+    REG_GROUP_SET(hw, clipBottomTop, gc->state.shadow.clipBottomTop);
+  }
+  REG_GROUP_END();
+#undef FN_NAME
+} /* _grTriFillRows */
+
 /*---------------------------------------------------------------------------
 ** grBufferClear
 */
@@ -1615,12 +1713,17 @@ GR_ENTRY(grBufferClear, void, (GrColor_t color, GrAlpha_t alpha, FxU32 depth))
          * want texturebuffer clears. Also failing the test below will get
          * us into `_grTriFill', which is not fixed for textureBuffer yet!
          */
-        if ((!(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPTOP_SHIFT)) &&
-           !(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPBOTTOM_SHIFT))) &&
+        if ((SLI_CLIP_ALIGNED() || _grSliClearSplit(NULL, NULL)) &&
             _GlideRoot.environment.waxon && ((gc->state.tbufferMask & 0xf) == 0xf)) /* KoolSmoky - come back to this! tbufferMask incorrect! */
         {
           FxU32 clipLeft, clipRight, clipTop, clipBottom ;
           FxU32 mask = 0xFFFFFFFF ;
+          /* [EXPERIMENT] see _grSliClearSplit */
+          FxU32 splitMinY = 0, splitMaxY = 0 ;
+          const FxBool splitP = (!SLI_CLIP_ALIGNED() &&
+                                 _grSliClearSplit(&splitMinY, &splitMaxY)) ;
+          const GrColor_t fillColor = color ;
+          const FxU32 fillDepth = depth ;
 
           clipLeft = gc->state.shadow.clipLeftRight ;
           clipRight = clipLeft & SST_CLIPRIGHT ;
@@ -1633,6 +1736,12 @@ GR_ENTRY(grBufferClear, void, (GrColor_t color, GrAlpha_t alpha, FxU32 depth))
           clipTop = (clipBottom & SST_CLIPTOP) ; 
           clipTop >>= (gc->sliCount >> 1) ;
           clipBottom >>= (SST_CLIPBOTTOM_SHIFT + (gc->sliCount >> 1)) ;
+
+          if (splitP) {
+            /* blit only the rows that sit on whole band groups */
+            clipTop    = (splitMaxY >> (gc->sliCount >> 1)) ;
+            clipBottom = (splitMinY >> (gc->sliCount >> 1)) ;
+          }
 
           if (doColorP)
           {
@@ -1712,6 +1821,17 @@ GR_ENTRY(grBufferClear, void, (GrColor_t color, GrAlpha_t alpha, FxU32 depth))
                                  clipLeft, clipBottom, clipRight, clipTop, depth,
                                  mask, gc->auxTiled, gc->state.shadow.auxBufferStride) ;
             }
+          }
+
+          if (splitP) {
+            /* and send the rows left over at the edges through the 3D pipeline */
+            const FxU32 clipMinY = ((gc->state.shadow.clipBottomTop >> SST_CLIPBOTTOM_SHIFT) & 0xFFF) ;
+            const FxU32 clipMaxY = ((gc->state.shadow.clipBottomTop >> SST_CLIPTOP_SHIFT) & 0xFFF) ;
+
+            if (splitMinY > clipMinY)
+              _grTriFillRows(fillColor, fillDepth, 0, clipMinY, splitMinY) ;
+            if (clipMaxY > splitMaxY)
+              _grTriFillRows(fillColor, fillDepth, 0, splitMaxY, clipMaxY) ;
           }
         }
          else
@@ -2067,12 +2187,17 @@ GR_EXT_ENTRY(grBufferClearExt, void, (GrColor_t color, GrAlpha_t alpha, FxU32 de
         /* If we start doing bikini lines, we will need to either send diff't size */
         /* blts to each chip, or send extra single line blts to certain chips */
         /* in addition to a blt for the common area of the fill.  */
-        if ((!(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPTOP_SHIFT)) &&
-           !(gc->state.shadow.clipBottomTop & (((gc->sliCount << gc->sliBandHeight) - 1) << SST_CLIPBOTTOM_SHIFT))) &&
+        if ((SLI_CLIP_ALIGNED() || _grSliClearSplit(NULL, NULL)) &&
             _GlideRoot.environment.waxon && ((gc->state.tbufferMask & 0xf) == 0xf)) /* KoolSmoky - come back to this! tbufferMask incorrect! */
         {
           FxU32 clipLeft, clipRight, clipTop, clipBottom ;
           FxU32 mask = 0xFFFFFFFF ;
+          /* [EXPERIMENT] see _grSliClearSplit */
+          FxU32 splitMinY = 0, splitMaxY = 0 ;
+          const FxBool splitP = (!SLI_CLIP_ALIGNED() &&
+                                 _grSliClearSplit(&splitMinY, &splitMaxY)) ;
+          const GrColor_t fillColor = color ;
+          const FxU32 fillDepth = depth ;
 
           clipLeft = gc->state.shadow.clipLeftRight ;
           clipRight = clipLeft & SST_CLIPRIGHT ;
@@ -2085,6 +2210,12 @@ GR_EXT_ENTRY(grBufferClearExt, void, (GrColor_t color, GrAlpha_t alpha, FxU32 de
           clipTop = (clipBottom & SST_CLIPTOP) ; 
           clipTop >>= (gc->sliCount >> 1) ;
           clipBottom >>= (SST_CLIPBOTTOM_SHIFT + (gc->sliCount >> 1)) ;
+
+          if (splitP) {
+            /* blit only the rows that sit on whole band groups */
+            clipTop    = (splitMaxY >> (gc->sliCount >> 1)) ;
+            clipBottom = (splitMinY >> (gc->sliCount >> 1)) ;
+          }
 
           if (doColorP) {
             /* Color has already been swizzled to RGB */
@@ -2174,6 +2305,17 @@ GR_EXT_ENTRY(grBufferClearExt, void, (GrColor_t color, GrAlpha_t alpha, FxU32 de
               }
             }  
           }  
+
+          if (splitP) {
+            /* and send the rows left over at the edges through the 3D pipeline */
+            const FxU32 clipMinY = ((gc->state.shadow.clipBottomTop >> SST_CLIPBOTTOM_SHIFT) & 0xFFF) ;
+            const FxU32 clipMaxY = ((gc->state.shadow.clipBottomTop >> SST_CLIPTOP_SHIFT) & 0xFFF) ;
+
+            if (splitMinY > clipMinY)
+              _grTriFillRows(fillColor, fillDepth, stencil, clipMinY, splitMinY) ;
+            if (clipMaxY > splitMaxY)
+              _grTriFillRows(fillColor, fillDepth, stencil, splitMaxY, clipMaxY) ;
+          }
         } else {
           /* */
           /* Not on an even sli bandheight boundary or range, or tbuffer mask isn't set to all buffers... */
@@ -3159,7 +3301,7 @@ _grBufferNumPending(void)
     } while (depth0 != depth1);
 
     if (depth1 == 0) {
-      for(i = MAX_BUFF_PENDING; i >= 0; --i)
+      for(i = MAX_BUFF_PENDING - 1; i >= 0; --i)
         gc->bufferSwaps[i] = 0xffffffff;
       gc->swapsPending = 0;
       goto NPDONE;
@@ -3171,7 +3313,7 @@ _grBufferNumPending(void)
   **  behind us, and one where it's ahead of us.
   */
   if (readPtr < gc->lastSwapCheck) { /* We've wrapped */
-    for(i = MAX_BUFF_PENDING; i >= 0; --i) {
+    for(i = MAX_BUFF_PENDING - 1; i >= 0; --i) {
       /* If it's between the last check and the end of the FIFO or between the
        beginning of the FIFO and the current Read pointer, then it's gone
        */
@@ -3183,7 +3325,7 @@ _grBufferNumPending(void)
       }
     }
   } else {                      /* It's behind us */
-    for(i = MAX_BUFF_PENDING; i >= 0; --i) {
+    for(i = MAX_BUFF_PENDING - 1; i >= 0; --i) {
       if(gc->bufferSwaps[i] != 0xffffffff) {
         if((gc->bufferSwaps[i] >= gc->lastSwapCheck) && (gc->bufferSwaps[i] <= readPtr)) {
           --gc->swapsPending;
@@ -4159,6 +4301,9 @@ _grFlushCommonStateRegs()
 {
 #define FN_NAME "_grFlushCommonStateRegs"
   GR_BEGIN_NOFIFOCHECK(FN_NAME, 97);
+
+  /* Everything is about to be rewritten from the shadows. */
+  _grStateCachesReset();
 
   /* NB: This logical write must be split into two writes since the
    * registers are non-contiguous (not good for packet 1) and are the

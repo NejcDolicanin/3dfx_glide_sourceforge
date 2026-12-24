@@ -927,6 +927,12 @@ void assertDefaultState(void)
   GrTexInfo textureinfo = {GR_LOD_LOG2_1, GR_LOD_LOG2_1,
                            GR_ASPECT_LOG2_1x1, GR_TEXFMT_8BIT, 0};
 
+  /* [EXPERIMENT] Every call below has to mark its state invalid so that
+   * each register gets written once, even when the argument is the value
+   * already stored.  Switch the redundant state filter off until done. */
+  _grStateDedup = FXFALSE;
+  _grStateCachesReset();
+
 #if FX_GLIDE_NAPALM
   if (IS_NAPALM(gc->bInfo->pciInfo.deviceID))
   {
@@ -1077,6 +1083,8 @@ void assertDefaultState(void)
   }
   gc->state.mode2ppc = FXFALSE;
   gc->state.mode2ppcTMU = 0xFFFFFFFF;
+
+  _grStateDedup = FXTRUE;
 } /* assertDefaultState */
 
 #ifndef DRI_BUILD

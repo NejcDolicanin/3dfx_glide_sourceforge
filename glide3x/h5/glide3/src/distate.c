@@ -373,6 +373,37 @@ gc->state.grEnableArgs.mode = GR_MODE_ENABLE;
 #define DISABLEMODE(mode) \
 gc->state.grEnableArgs.mode = GR_MODE_DISABLE;
 
+/* [EXPERIMENT] Redundant state filtering.
+ *
+ * A state call that passes the arguments Glide already holds changes
+ * nothing, but it used to mark the state invalid anyway, which costs a
+ * revalidation and register writes on the next primitive.  The setters
+ * below now return early in that case.
+ *
+ * The filter is switched off while assertDefaultState() runs: there the
+ * calls are made precisely to get every register written once, whatever
+ * the arguments happen to be.
+ */
+FxBool _grStateDedup = FXTRUE;
+
+#define ARG_SAME(function, arg) \
+(gc->state.stateArgs.function ## Args.arg == (arg))
+
+/* What the per-chip fogMode sequence in _grValidateState last programmed. */
+static GrGC* fogModeHwGC  = NULL;
+static FxU32 fogModeHwVal = 0;
+
+extern void _grTexLodDitherDesync(void);
+
+/* Forget everything the experimental filters believe about the hardware.
+ * Called whenever registers are written behind their back. */
+void
+_grStateCachesReset(void)
+{
+  fogModeHwGC = NULL;
+  _grTexLodDitherDesync();
+}
+
 /*-------------------------------------------------------------------
   Function: grAlphaBlendFunction
   Date: 06-Oct-97
@@ -387,6 +418,16 @@ GR_DIENTRY(grAlphaBlendFunction, void , (GrAlphaBlendFnc_t rgb_sf, GrAlphaBlendF
 {
  #define FN_NAME "grAlphaBlendFunction"
   GR_BEGIN_NOFIFOCHECK("grAlphaBlendFunction\n", 87);
+
+  if (_grStateDedup &&
+      IS_NAPALM(gc->bInfo->pciInfo.deviceID) &&
+      ARG_SAME(grAlphaBlendFunction, rgb_sf) &&
+      ARG_SAME(grAlphaBlendFunction, rgb_df) &&
+      ARG_SAME(grAlphaBlendFunction, alpha_sf) &&
+      ARG_SAME(grAlphaBlendFunction, alpha_df) &&
+      (LOADARG(grAlphaBlendFunction, rgb_op) == GR_BLEND_OP_ADD) &&
+      (LOADARG(grAlphaBlendFunction, alpha_op) == GR_BLEND_OP_ADD))
+    return;
 
   /* Invalidate AlphaMode */
   INVALIDATE(alphaMode)
@@ -424,6 +465,15 @@ GR_EXT_ENTRY(grAlphaBlendFunctionExt, void ,
 {
 #define FN_NAME "grAlphaBlendFunctionExt"
   GR_BEGIN_NOFIFOCHECK("grAlphaBlendFunctionExt\n", 87);
+
+  if (_grStateDedup &&
+      ARG_SAME(grAlphaBlendFunction, rgb_sf) &&
+      ARG_SAME(grAlphaBlendFunction, rgb_df) &&
+      ARG_SAME(grAlphaBlendFunction, rgb_op) &&
+      ARG_SAME(grAlphaBlendFunction, alpha_sf) &&
+      ARG_SAME(grAlphaBlendFunction, alpha_df) &&
+      ARG_SAME(grAlphaBlendFunction, alpha_op))
+    return;
   
   /* Invalidate AlphaMode */
   INVALIDATE(alphaMode);
@@ -455,6 +505,9 @@ GR_DIENTRY(grAlphaTestFunction, void , (GrCmpFnc_t fnc) )
  #define FN_NAME "grAlphaTestFunction"
   GR_BEGIN_NOFIFOCHECK("grAlphaTestFunction\n", 87);
 
+  if (_grStateDedup && ARG_SAME(grAlphaTestFunction, fnc))
+    return;
+
   /* Invalidate AlphaMode */
   INVALIDATE(alphaMode);
 
@@ -477,6 +530,9 @@ GR_DIENTRY(grAlphaTestReferenceValue, void , (GrAlpha_t value) )
 {
  #define FN_NAME "grAlphaTestReferenceValue"
   GR_BEGIN_NOFIFOCHECK("grAlphaTestReferenceValue\n", 87);
+
+  if (_grStateDedup && ARG_SAME(grAlphaTestReferenceValue, value))
+    return;
 
   INVALIDATE(alphaMode);
 
@@ -501,6 +557,16 @@ GR_DIENTRY(grAlphaCombine, void ,
 {
  #define FN_NAME "grAlphaCombine"
   GR_BEGIN_NOFIFOCHECK("grAlphaCombine\n", 85);
+
+  if (_grStateDedup &&
+      !(gc->state.combineExtsInUse & STATE_USING_CA) &&
+      (gc->state.grEnableArgs.combine_ext_mode == GR_MODE_DISABLE) &&
+      ARG_SAME(grAlphaCombine, function) &&
+      ARG_SAME(grAlphaCombine, factor) &&
+      ARG_SAME(grAlphaCombine, local) &&
+      ARG_SAME(grAlphaCombine, other) &&
+      ARG_SAME(grAlphaCombine, invert))
+    return;
 
   INVALIDATE(fbzColorPath);
   INVALIDATE(tmuConfig);
@@ -563,6 +629,16 @@ GR_DIENTRY(grColorCombine, void , (GrCombineFunction_t function,
 #define FN_NAME "grColorCombine"
   GR_BEGIN_NOFIFOCHECK("grColorCombine\n",85);
 
+  if (_grStateDedup &&
+      !(gc->state.combineExtsInUse & STATE_USING_CC) &&
+      (gc->state.grEnableArgs.combine_ext_mode == GR_MODE_DISABLE) &&
+      ARG_SAME(grColorCombine, function) &&
+      ARG_SAME(grColorCombine, factor) &&
+      ARG_SAME(grColorCombine, local) &&
+      ARG_SAME(grColorCombine, other) &&
+      ARG_SAME(grColorCombine, invert))
+    return;
+
   INVALIDATE(fbzColorPath);
   INVALIDATE(tmuConfig);
   
@@ -599,6 +675,9 @@ GR_DIENTRY(grChromakeyMode, void , (GrChromakeyMode_t mode) )
 {
 #define FN_NAME "grChromakeyMode"
   GR_BEGIN_NOFIFOCHECK("grChromakeyMode\n",85);
+
+  if (_grStateDedup && ARG_SAME(grChromakeyMode, mode))
+    return;
 
   INVALIDATE(fbzMode);
 
@@ -703,6 +782,9 @@ GR_DIENTRY(grDepthMask, void , (FxBool enable) )
 
   GR_BEGIN_NOFIFOCHECK("grDepthMask\n", 85);
 
+  if (_grStateDedup && ARG_SAME(grDepthMask, enable))
+    return;
+
   INVALIDATE(fbzMode);
 
   STOREARG(grDepthMask, enable);
@@ -725,6 +807,9 @@ GR_DIENTRY(grDepthBufferFunction, void , (GrCmpFnc_t fnc) )
 {
  #define FN_NAME "grDepthBufferFunction"
   GR_BEGIN_NOFIFOCHECK("grDepthBufferFunction\n", 85);
+
+  if (_grStateDedup && ARG_SAME(grDepthBufferFunction, fnc))
+    return;
 
   INVALIDATE(fbzMode);
 
@@ -749,6 +834,9 @@ GR_DIENTRY(grDepthBufferMode, void , (GrDepthBufferMode_t mode) )
  #define FN_NAME "grDepthBufferMode"
 
   GR_BEGIN_NOFIFOCHECK("grDepthBufferMode\n", 85);
+
+  if (_grStateDedup && ARG_SAME(grDepthBufferMode, mode))
+    return;
 
   INVALIDATE(fbzMode);
 
@@ -904,6 +992,21 @@ GR_EXT_ENTRY(grColorCombineExt, void , (GrCCUColor_t     a,
 #define FN_NAME "grColorCombineExt"
   GR_BEGIN_NOFIFOCHECK("grColorCombineExt\n",85);
 
+  if (_grStateDedup &&
+      (gc->state.combineExtsInUse & STATE_USING_CC) &&
+      (gc->state.grEnableArgs.combine_ext_mode == GR_MODE_ENABLE) &&
+      ARG_SAME(grColorCombineExt, a) &&
+      ARG_SAME(grColorCombineExt, a_mode) &&
+      ARG_SAME(grColorCombineExt, b) &&
+      ARG_SAME(grColorCombineExt, b_mode) &&
+      ARG_SAME(grColorCombineExt, c) &&
+      ARG_SAME(grColorCombineExt, c_invert) &&
+      ARG_SAME(grColorCombineExt, d) &&
+      ARG_SAME(grColorCombineExt, d_invert) &&
+      ARG_SAME(grColorCombineExt, shift) &&
+      ARG_SAME(grColorCombineExt, invert))
+    return;
+
 #if DEBUG_2PPC
   GDBG_PRINTF("grColorCombineExt(a=%x,am=%x,b=%x,bm=%x,c=%x,ci=%d,d=%x,di=%x,s=%d,i=%d)\n",
     a,a_mode,b,b_mode,c,c_invert,d,d_invert,shift,invert);
@@ -963,6 +1066,21 @@ GR_EXT_ENTRY(grAlphaCombineExt, void , (GrACUColor_t     a,
 {
 #define FN_NAME "grAlphaCombineExt"
   GR_BEGIN_NOFIFOCHECK("grAlphaCombineExt\n",85);
+
+  if (_grStateDedup &&
+      (gc->state.combineExtsInUse & STATE_USING_CA) &&
+      (gc->state.grEnableArgs.combine_ext_mode == GR_MODE_ENABLE) &&
+      ARG_SAME(grAlphaCombineExt, a) &&
+      ARG_SAME(grAlphaCombineExt, a_mode) &&
+      ARG_SAME(grAlphaCombineExt, b) &&
+      ARG_SAME(grAlphaCombineExt, b_mode) &&
+      ARG_SAME(grAlphaCombineExt, c) &&
+      ARG_SAME(grAlphaCombineExt, c_invert) &&
+      ARG_SAME(grAlphaCombineExt, d) &&
+      ARG_SAME(grAlphaCombineExt, d_invert) &&
+      ARG_SAME(grAlphaCombineExt, shift) &&
+      ARG_SAME(grAlphaCombineExt, invert))
+    return;
 
 #if DEBUG_2PPC
   GDBG_PRINTF("grAlphaCombineExt(a=%x,am=%x,b=%x,bm=%x,c=%x,ci=%d,d=%x,di=%x,s=%d,i=%d)\n",
@@ -1040,6 +1158,9 @@ GR_DIENTRY(grDitherMode, void , (GrDitherMode_t mode) )
  #define FN_NAME "grDitherMode"
 
   GR_BEGIN_NOFIFOCHECK("grDitherMode\n", 85);
+
+  if (_grStateDedup && ARG_SAME(grDitherMode, mode))
+    return;
 
   INVALIDATE(fbzMode);
 
@@ -1303,9 +1424,13 @@ GR_DIENTRY(grDepthBiasLevel, void , (FxI32 level) )
 
   GR_BEGIN_NOFIFOCHECK("grDepthBiasLevel\n", 83);
 
+  if (gc->state.forced32BPP) level*=256;
+
+  if (_grStateDedup && (LOADARG(grDepthBiasLevel, level) == (FxU32)level))
+    return;
+
   INVALIDATE(zaColor);
 
-  if (gc->state.forced32BPP) level*=256;
 
   STOREARG(grDepthBiasLevel, level);
 
@@ -1354,6 +1479,9 @@ GR_DIENTRY(grFogColorValue, void , (GrColor_t color) )
 {
 #define FN_NAME "grFogColorValue"
   GR_BEGIN_NOFIFOCHECK("grFogColorValue\n", 83);
+
+  if (_grStateDedup && ARG_SAME(grFogColorValue, color))
+    return;
 
   INVALIDATE(fogColor);
 
@@ -1537,7 +1665,167 @@ _grValidateTMUState()
 
   palletizedTexture = gc->state.palletizedTexture[0] | gc->state.palletizedTexture[1];
 
-  
+  /* Any TMU revalidation may rewrite tLOD on every chip. */
+  _grTexLodDitherDesync();
+
+#ifdef FX_GLIDE_NAPALM
+  /* [EXPERIMENT] Stay in 2 pixel per clock mode when nothing asks to leave it.
+   *
+   * The loop below always drops out of 2PPC before it touches a TMU that
+   * is in use and then turns it back on once it finds TMU1 idle.  For
+   * ordinary single texturing that means every grColorCombine /
+   * grAlphaCombine / grTexCombine costs 12 nopCMD pipeline flushes, three
+   * combineMode writes, a full rewrite of both TMUs and three more
+   * combineMode writes, only to arrive at the mode it started in.
+   *
+   * When 2PPC is on and this pass would end with it on again for the same
+   * owning TMU, work out the register values that pass would end up with,
+   * and write only the ones that differ from what the hardware holds.
+   * The texture calls in gtex.c already write TMU registers while 2PPC is
+   * on, so this asks nothing new of the hardware.
+   */
+  if (IS_NAPALM(gc->bInfo->pciInfo.deviceID) &&
+      gc->do2ppc &&
+      gc->state.mode2ppc &&
+      (gc->num_tmu == 2) &&
+      !palletizedTexture &&
+      (gc->state.shadow.combineMode & SST_CM_ENABLE_TWO_PIXELS_PER_CLOCK)) {
+    const FxU32 required0 = texturingRequiredByFBI;
+    const FxU32 required1 = (required0 &&
+                             (gc->state.tcc_requires_prev_texture[0] ||
+                              gc->state.tac_requires_prev_texture[0]));
+    const FxU32 owner = (doTMU0Passthrough ? GR_TMU1 : GR_TMU0);
+
+    if ((doTMU0Passthrough || !required1) &&
+        ((FxU32)gc->state.mode2ppcTMU == owner)) {
+      const struct tmuState_s* src = &gc->state.tmuShadow[owner];
+      struct tmuState_s* real[2];
+      struct tmuState_s want;
+      FxBool forcedLod = FXFALSE;
+      FxBool wrTexMode, wrBase, wrCombine, wrChroma;
+
+      real[0] = &gc->state.shadow.tmuState[GR_TMU0];
+      real[1] = &gc->state.shadow.tmuState[GR_TMU1];
+
+      /* The values the loop below would leave in both TMUs. */
+      want = *real[0];
+      want.textureMode     = src->textureMode;
+      want.tLOD            = src->tLOD;
+      if (!doTMU0Passthrough &&
+          ((gc->state.tmuMask & GR_TMUMASK_TMU0) == 0)) {
+        /* TMU0 is not texturing: force its LOD to 1x1 */
+        want.tLOD = SST_TLOD_MINMAX_INT(8, 8);
+        forcedLod = FXTRUE;
+      }
+      want.tDetail         = src->tDetail;
+      want.texBaseAddr     = src->texBaseAddr;
+      want.texBaseAddr_1   = src->texBaseAddr_1;
+      want.texBaseAddr_2   = src->texBaseAddr_2;
+      want.texBaseAddr_3_8 = src->texBaseAddr_3_8;
+      want.combineMode     = (src->combineMode | SST_CM_ENABLE_TWO_PIXELS_PER_CLOCK);
+      if (want.combineMode & SST_CM_DISABLE_CHROMA_SUBSTITUTION) {
+        want.texchromaKey   = gc->state.tmuColor[owner];
+        want.texchromaRange = gc->state.tmuColor[owner];
+      } else {
+        want.texchromaKey   = src->texchromaKey;
+        want.texchromaRange = src->texchromaRange;
+      }
+
+#define TMU_DIFF(__f) ((real[0]->__f != want.__f) || (real[1]->__f != want.__f))
+      /* With sub-sample LOD dithering each chip carries its own tLOD, so
+       * keep rewriting that group exactly as before. */
+      wrTexMode = (gc->state.per_tmu[GR_TMU0].texSubLodDither ||
+                   gc->state.per_tmu[GR_TMU1].texSubLodDither ||
+                   TMU_DIFF(textureMode) || TMU_DIFF(tLOD) || TMU_DIFF(tDetail));
+      wrBase    = (TMU_DIFF(texBaseAddr)   || TMU_DIFF(texBaseAddr_1) ||
+                   TMU_DIFF(texBaseAddr_2) || TMU_DIFF(texBaseAddr_3_8));
+      wrCombine = TMU_DIFF(combineMode);
+      wrChroma  = (TMU_DIFF(texchromaKey) || TMU_DIFF(texchromaRange));
+
+      /* non-compressed -> compressed chip bug workaround. */
+      if (((want.textureMode ^ real[0]->textureMode) |
+           (want.textureMode ^ real[1]->textureMode)) &
+          SST_COMPRESSED_TEXTURES & want.textureMode) {
+        GR_SET_EXPECTED_SIZE(sizeof(FxU32)*1, 1);
+        GR_SET(eChipTMU0 | eChipTMU1, hw, nopCMD,  0);
+        GR_CHECK_SIZE();
+      }
+#undef TMU_DIFF
+
+      for(tmu = 0; tmu < 2; tmu++) {
+        chipField = (FifoChipField)(0x02UL << tmu);
+        tmuHw = SST_TMU(hw, tmu);
+
+        if (wrTexMode) {
+          REG_GROUP_BEGIN(chipField, textureMode, 3, 0x07);
+          {
+            REG_GROUP_SET(tmuHw, textureMode, want.textureMode);
+            REG_GROUP_SET(tmuHw, tLOD, want.tLOD);
+            REG_GROUP_SET(tmuHw, tDetail, want.tDetail);
+          }
+          REG_GROUP_END();
+
+          /* Same TMU selection as the loop below uses. */
+          if(gc->state.per_tmu[(tmu == GR_TMU0) ? owner : GR_TMU0].texSubLodDither)
+            g3LodBiasPerChip(tmu, want.tLOD);
+        }
+
+        if (wrBase) {
+          REG_GROUP_BEGIN(chipField, texBaseAddr, 4, 0x0f);
+          {
+            REG_GROUP_SET(tmuHw, texBaseAddr, want.texBaseAddr);
+            REG_GROUP_SET(tmuHw, texBaseAddr1, want.texBaseAddr_1);
+            REG_GROUP_SET(tmuHw, texBaseAddr2, want.texBaseAddr_2);
+            REG_GROUP_SET(tmuHw, texBaseAddr38, want.texBaseAddr_3_8);
+          }
+          REG_GROUP_END();
+        }
+
+        if (wrCombine) {
+          REG_GROUP_BEGIN(chipField, combineMode, 1, 0x01);
+          {
+            REG_GROUP_SET(tmuHw, combineMode, want.combineMode);
+          }
+          REG_GROUP_END();
+        }
+
+        if (wrChroma) {
+          REG_GROUP_BEGIN(chipField, chromaKey, 2, 0x03);
+          {
+            REG_GROUP_SET(tmuHw, chromaKey, want.texchromaKey);
+            REG_GROUP_SET(tmuHw, chromaRange, want.texchromaRange);
+          }
+          REG_GROUP_END();
+        }
+
+        real[tmu]->textureMode     = want.textureMode;
+        real[tmu]->tLOD            = want.tLOD;
+        real[tmu]->tDetail         = want.tDetail;
+        real[tmu]->texBaseAddr     = want.texBaseAddr;
+        real[tmu]->texBaseAddr_1   = want.texBaseAddr_1;
+        real[tmu]->texBaseAddr_2   = want.texBaseAddr_2;
+        real[tmu]->texBaseAddr_3_8 = want.texBaseAddr_3_8;
+        real[tmu]->combineMode     = want.combineMode;
+        real[tmu]->texchromaKey    = want.texchromaKey;
+        real[tmu]->texchromaRange  = want.texchromaRange;
+      }
+
+      /* Leave the bookkeeping the way the loop below would. */
+      gc->state.tmuShadow[GR_TMU0].combineMode |= SST_CM_ENABLE_TWO_PIXELS_PER_CLOCK;
+      gc->state.tmuShadow[GR_TMU1].combineMode |= SST_CM_ENABLE_TWO_PIXELS_PER_CLOCK;
+      if (doTMU0Passthrough) {
+        gc->state.tmuInvalid[GR_TMU0] = 0xffffffff;
+        gc->state.tmuMask &= ~GR_TMUMASK_TMU0;
+      } else {
+        gc->state.tmuInvalid[GR_TMU0] = ((forcedLod && !required0) ? textureModeBIT : 0);
+        gc->state.tmuMask &= ~GR_TMUMASK_TMU1;
+      }
+      gc->state.tmuInvalid[GR_TMU1] = 0xffffffff;
+
+      return;
+    }
+  }
+#endif /* FX_GLIDE_NAPALM */
   
   for(tmu = 0; tmu < gc->num_tmu; tmu++) {
     FxU32 texSubLodDitherTMU = tmu;
@@ -1905,7 +2193,8 @@ _grValidateState()
 
   FxU32
     alphaTestOptimization = FXFALSE,
-    updateAlphaMode = FXFALSE;
+    updateAlphaMode = FXFALSE,
+    fogModeSame = FXFALSE;
     
   GR_BEGIN_NOFIFOCHECK(FN_NAME, 85);
   GDBG_INFO_MORE(gc->myLevel, "(0x%X)\n", gc->state.invalid);
@@ -2482,6 +2771,17 @@ _grValidateState()
   if (NOTVALID(fogMode)) {
      
     _grFogMode(LOADARG(grFogMode, mode));
+    /* [EXPERIMENT] fogMode is invalidated by every blend function change,
+     * and under FSAA rewriting it costs a chipMask change (a pipeline
+     * flush) per chip.  Skip the rewrite when the value is the one these
+     * same writes programmed last time. */
+    fogModeSame  = ((fogModeHwGC == gc) &&
+                    (fogModeHwVal == gc->state.shadow.fogMode));
+    fogModeHwGC  = gc;
+    fogModeHwVal = gc->state.shadow.fogMode;
+    if (fogModeSame) {
+      /* already programmed on every chip */
+    } else
     if(gc->grPixelSample == 2) {
       if(gc->grSamplesPerChip == 2) {
         /* All chips get the same fogMode value */

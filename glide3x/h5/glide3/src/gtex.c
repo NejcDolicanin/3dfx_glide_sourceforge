@@ -981,6 +981,29 @@ _grTexCheckTriLinear(GrChipID_t tmu)
 } /* _grTexCheckTriLinear*/
 #endif /* GLIDE_CHECK_TRILINEAR */
 
+/* [EXPERIMENT] Sub-sample LOD dither bookkeeping.
+ *
+ * With FSAA sub-sample LOD dithering every grTexSource used to rewrite
+ * tLOD on all chips and then again, biased, on the odd chips, which takes
+ * two chipMask changes (pipeline flushes) per texture bind.  When the new
+ * texture needs the tLOD value that is already loaded, and nothing else
+ * has written tLOD since grTexSource last did the full sequence, the
+ * register can be left alone.
+ *
+ * lodDitherSynced[tmu] is that "nothing else has written it" flag.
+ */
+static GrGC*  lodDitherSyncGC = NULL;
+static FxBool lodDitherSynced[GLIDE_NUM_TMU];
+
+void
+_grTexLodDitherDesync(void)
+{
+  int i;
+
+  for (i = 0; i < GLIDE_NUM_TMU; i++)
+    lodDitherSynced[i] = FXFALSE;
+}
+
 void
 _grTex2ppc(FxBool enable)
 {
@@ -1008,6 +1031,8 @@ _grTex2ppc(FxBool enable)
   
   if (enable == oldstate)
     return;
+
+  _grTexLodDitherDesync();
 
   gc->state.mode2ppc = enable;
   
@@ -3024,6 +3049,12 @@ GR_ENTRY(grTexSource, void,
   /* Update real shadows and update hardware immediately if we can. */
   if(!gc->state.mode2ppc || (tmu == gc->state.mode2ppcTMU)) {
     SstRegs* tmuHw = SST_TMU(hw, tmu);
+    /* [EXPERIMENT] see lodDitherSynced above */
+    const FxBool keepLod = (gc->state.per_tmu[tmu].texSubLodDither &&
+                            !doNOP &&
+                            (lodDitherSyncGC == gc) &&
+                            lodDitherSynced[tmu] &&
+                            (gc->state.shadow.tmuState[tmu].tLOD == tLod));
     
     gc->state.shadow.tmuState[tmu].textureMode = texMode;
     gc->state.shadow.tmuState[tmu].tLOD = tLod;
@@ -3040,16 +3071,30 @@ GR_ENTRY(grTexSource, void,
       GR_CHECK_SIZE();
     }    
     _grChipMask( SST_CHIP_MASK_ALL_CHIPS );
-    REG_GROUP_BEGIN((0x02UL << tmu), textureMode, 3, 0x0B);
-    {
-      REG_GROUP_SET(tmuHw, textureMode, gc->state.shadow.tmuState[tmu].textureMode);
-      REG_GROUP_SET(tmuHw, tLOD, gc->state.shadow.tmuState[tmu].tLOD);
-      REG_GROUP_SET(tmuHw, texBaseAddr, gc->state.shadow.tmuState[tmu].texBaseAddr);
-    }
-    REG_GROUP_END();
-    _grChipMask( gc->chipmask );
-    if(gc->state.per_tmu[tmu].texSubLodDither)
+    if (keepLod) {
+      /* tLOD, and its per-chip copies, already hold this value */
+      REG_GROUP_BEGIN((0x02UL << tmu), textureMode, 2, 0x09);
+      {
+        REG_GROUP_SET(tmuHw, textureMode, gc->state.shadow.tmuState[tmu].textureMode);
+        REG_GROUP_SET(tmuHw, texBaseAddr, gc->state.shadow.tmuState[tmu].texBaseAddr);
+      }
+      REG_GROUP_END();
+      _grChipMask( gc->chipmask );
+    } else {
+      REG_GROUP_BEGIN((0x02UL << tmu), textureMode, 3, 0x0B);
+      {
+        REG_GROUP_SET(tmuHw, textureMode, gc->state.shadow.tmuState[tmu].textureMode);
+        REG_GROUP_SET(tmuHw, tLOD, gc->state.shadow.tmuState[tmu].tLOD);
+        REG_GROUP_SET(tmuHw, texBaseAddr, gc->state.shadow.tmuState[tmu].texBaseAddr);
+      }
+      REG_GROUP_END();
+      _grChipMask( gc->chipmask );
+      if(gc->state.per_tmu[tmu].texSubLodDither) {
         g3LodBiasPerChip(tmu, gc->state.shadow.tmuState[tmu].tLOD);
+        lodDitherSyncGC = gc;
+        lodDitherSynced[tmu] = FXTRUE;
+      }
+    }
   } else {
     INVALIDATE_TMU(tmu, textureMode);
     INVALIDATE_TMU(tmu, texBaseAddr);
@@ -3785,6 +3830,10 @@ void g3LodBiasPerChip(GrChipID_t tmu, FxU32 tLod)
 {
 #define FN_NAME "g3LodBiasPerChip"
   GR_BEGIN_NOFIFOCHECK("g3LodBiasPerChip", 88);
+
+  /* Whoever calls this has just rewritten tLOD; grTexSource sets the flag
+   * again itself once it is done. */
+  _grTexLodDitherDesync();
 
   if( /*(_GlideRoot.environment.texSubLodDither != 1) ||*//* we won't get here if 0 */
       /*((gc->sliCount == gc->chipCount) && (gc->grSamplesPerChip == 1)) ||*//* check done in grTexMipMapMode */
