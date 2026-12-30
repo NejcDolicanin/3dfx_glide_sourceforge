@@ -1,0 +1,90 @@
+name: Build Glide 3
+
+# glide3x.dll for Napalm (Voodoo4/5), built with Makefile.win32 by VC6 under Wine in the vc6-docker image
+# (https://github.com/startergo/vc6-docker): the same options as the README's Windows build. The image is built
+# from its Dockerfile in each run; its layers are kept in this repository's Actions cache, so only the first run
+# downloads the toolchain (about 650 MB from archive.org and SourceForge, each file MD5-checked).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      make_args:
+        description: 'make arguments (empty: FX_GLIDE_HW=h5 USE_X86=1 USE_3DNOW=1 USE_MMX=1 USE_SSE=1 USE_SSE2=1 TEXUS2=1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out vc6-docker
+        uses: actions/checkout@v4
+        with:
+          repository: startergo/vc6-docker
+          ref: main
+          path: .vc6-docker
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the vc6-docker image (cached)
+        uses: docker/build-push-action@v6
+        with:
+          context: .vc6-docker
+          tags: vc6-docker
+          load: true
+          cache-from: type=gha,scope=vc6-docker
+          cache-to: type=gha,scope=vc6-docker,mode=max
+
+      - name: Build glide3x.dll
+        env:
+          MAKE_ARGS: ${{ github.event.inputs.make_args }}
+        run: |
+          docker run --rm -v "$PWD":/prj vc6-docker bash /opt/vc/build-glide.sh $MAKE_ARGS
+          ls -la glide3x/h5/lib/
+
+      - name: Show the DLL's version
+        run: |
+          python3 - glide3x/h5/lib/glide3x.dll <<'EOF'
+          import re, sys
+          b = open(sys.argv[1], 'rb').read().decode('utf-16-le', errors='ignore')
+          m = re.search(r'FileVersion\x00+([^\x00]+)', b)
+          print('glide3x.dll', m.group(1) if m else '(no version resource)')
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glide3x-h5
+          path: |
+            glide3x/h5/lib/glide3x.dll
+            glide3x/h5/lib/glide3x.lib
+          if-no-files-found: error
+
+  # Only this job, and only for a v* tag, gets a token that can write (the release).
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: glide3x-h5
+          path: out
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/glide3x.dll
+            out/glide3x.lib
